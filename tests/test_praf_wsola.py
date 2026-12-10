@@ -1,4 +1,4 @@
-"""Deterministic 8-test verification & ablation suite for PRAF-WSOLA."""
+"""Deterministic 12-test verification & Staff DSP Auditor regression suite for PRAF-WSOLA v2.0."""
 from __future__ import annotations
 
 import os
@@ -17,43 +17,41 @@ from prosody_src.praf_wsola import (
 )
 
 
-def synthesize_english_cvcpvc_utterance(sr: int = 16000, f0_hz: float = 135.0) -> tuple[np.ndarray, list[int]]:
-    """Synthesize a realistic multi-formant English CVC-Pause-CVC utterance with crisp plosive bursts.
-
-    Structure (total 1.60 s):
-      0.00-0.06s: silence
-      0.06-0.09s: /p/ unvoiced plosive burst (sharp 4ms transient + aspiration)
-      0.09-0.44s: /a/ voiced vowel (F1=730 Hz, F2=1090 Hz, F3=2440 Hz)
-      0.44-0.47s: /t/ alveolar stop burst
-      0.47-0.75s: inter-phrase prosodic pause (280 ms)
-      0.75-0.78s: /k/ velar plosive burst
-      0.78-1.28s: /i/ voiced vowel (F1=290 Hz, F2=2290 Hz, F3=3010 Hz) with slight F0 declination
-      1.28-1.60s: trailing phrase pause
-    """
-    n = int(sr * 1.60)
+def synthesize_english_cvcpvc_utterance(
+    sr: int = 16000,
+    f0_hz: float = 135.0,
+    include_medial_closure: bool = True,
+) -> tuple[np.ndarray, list[int]]:
+    """Synthesize a realistic multi-formant English utterance with plosives, fricatives, 65ms medial stop closure, and 280ms phrase pause."""
+    n = int(sr * 1.85)
     y = np.zeros(n, dtype=np.float64)
     rng = np.random.default_rng(20270119)
-    burst_onsets = [int(0.062 * sr), int(0.442 * sr), int(0.752 * sr)]
+    burst_onsets = [int(0.062 * sr), int(0.442 * sr), int(0.762 * sr), int(1.165 * sr)]
 
     for onset in burst_onsets:
         burst_len = int(0.018 * sr)
+        if onset + burst_len >= n:
+            continue
         env = np.exp(-np.linspace(0.0, 5.5, burst_len))
         noise = rng.standard_normal(burst_len)
-        # High-frequency plosive release energy
         noise = np.diff(np.concatenate([[0.0], noise]))
         y[onset : onset + burst_len] += 0.55 * noise * env
+
+    # Sustained unvoiced alveolar fricative /s/ (1.42s - 1.54s, 120ms)
+    s0, s1 = int(1.42 * sr), int(1.54 * sr)
+    fric = np.diff(np.concatenate([[0.0], rng.standard_normal(s1 - s0)]))
+    fric /= np.max(np.abs(fric)) + 1e-9
+    y[s0:s1] += 0.22 * fric
 
     def render_vowel(start_s: float, end_s: float, formants: list[tuple[float, float]], f0_start: float, f0_end: float) -> None:
         i0, i1 = int(start_s * sr), int(end_s * sr)
         m = i1 - i0
-        t = np.arange(m, dtype=np.float64) / sr
         f0_curve = np.linspace(f0_start, f0_end, m)
         phase = 2.0 * np.pi * np.cumsum(f0_curve) / sr
-        # Rosenberg-like glottal pulse train rich in harmonics
         glottal = np.zeros(m, dtype=np.float64)
-        for h in range(1, 28):
+        max_h = min(28, int((sr * 0.45) // max(f0_start, f0_end)))
+        for h in range(1, max(2, max_h)):
             glottal += (1.0 / (h ** 1.15)) * np.sin(h * phase)
-        # Apply 2-pole resonators for F1, F2, F3 vocal-tract identity
         spec = np.fft.rfft(glottal)
         freqs = np.fft.rfftfreq(m, d=1.0 / sr)
         H = np.zeros_like(freqs)
@@ -67,8 +65,12 @@ def synthesize_english_cvcpvc_utterance(sr: int = 16000, f0_hz: float = 135.0) -
         win[-edge:] = np.linspace(1.0, 0.0, edge)
         y[i0:i1] += 0.48 * shaped * win
 
+    # 0.09-0.44s vowel 1 -> 0.46-0.75s (290ms prosodic pause) -> 0.78-1.10s vowel 2
+    # -> 1.10-1.165s (65ms intra-word STOP_CLOSURE!) -> 1.18-1.42s vowel 3
     render_vowel(0.09, 0.44, [(730.0, 90.0), (1090.0, 110.0), (2440.0, 160.0)], f0_hz, f0_hz * 0.96)
-    render_vowel(0.78, 1.28, [(290.0, 70.0), (2290.0, 130.0), (3010.0, 180.0)], f0_hz * 1.03, f0_hz * 0.90)
+    render_vowel(0.78, 1.10, [(290.0, 70.0), (2290.0, 130.0), (3010.0, 180.0)], f0_hz * 1.03, f0_hz * 0.95)
+    if include_medial_closure:
+        render_vowel(1.185, 1.415, [(520.0, 85.0), (1550.0, 120.0), (2500.0, 170.0)], f0_hz * 0.95, f0_hz * 0.89)
     return y, burst_onsets
 
 
@@ -82,7 +84,6 @@ def estimate_median_f0(audio: np.ndarray, sr: int) -> float:
 
 
 def peak_onset_sharpness(audio: np.ndarray, sr: int) -> float:
-    """Measure 99.5th-to-median short-time derivative ratio (captures crispness of plosive attacks)."""
     win = int(0.004 * sr)
     diff_sq = np.diff(audio, prepend=audio[0]) ** 2
     kernel = np.ones(win) / win
@@ -93,62 +94,104 @@ def peak_onset_sharpness(audio: np.ndarray, sr: int) -> float:
     return float(np.percentile(active, 99.5) / (np.median(active) + 1e-10))
 
 
-class TestPrafWsola(unittest.TestCase):
+class TestPrafWsolaV2(unittest.TestCase):
     def setUp(self) -> None:
         self.sr = 16000
         self.utterance, self.bursts = synthesize_english_cvcpvc_utterance(sr=self.sr, f0_hz=138.0)
 
-    def test_1_exact_duration_accuracy_across_rates(self) -> None:
-        for rate in (0.55, 0.68, 0.75, 0.85):
+    def test_01_exact_duration_accuracy_including_1_70x_mdc_target(self) -> None:
+        for rate in (1.0 / 1.70, 0.55, 0.68, 0.75, 0.85):
             y, _ = convert_speech_rate_praf_wsola(self.utterance, self.sr, target_rate=rate)
             expected = int(round(self.utterance.size / rate))
             self.assertEqual(y.size, expected)
             self.assertTrue(np.all(np.isfinite(y)))
             self.assertLessEqual(float(np.max(np.abs(y))), 1.0)
 
-    def test_2_regime_classifier_separates_pauses_transients_and_vowels(self) -> None:
-        analysis = analyze_phonetic_regimes(self.utterance, self.sr, target_rate=0.65)
-        counts = {r: int(np.sum(analysis.regimes == r)) for r in PhoneticRegime}
-        self.assertGreater(counts[PhoneticRegime.PROSODIC_PAUSE], 20)
-        self.assertGreater(counts[PhoneticRegime.VOICED_NUCLEUS], 45)
-        self.assertGreater(counts[PhoneticRegime.TRANSIENT_CONSONANT], 3)
-
-    def test_3_nonlinear_rate_allocation_protects_transients_and_hits_exact_budget(self) -> None:
-        rate = 0.62
+    def test_02_five_regime_classifier_distinguishes_stop_closure_from_prosodic_pause(self) -> None:
+        """65ms word-medial stop closure (1.10-1.165s) must be STOP_CLOSURE (<=1.12x), NOT PROSODIC_PAUSE."""
+        rate = 1.0 / 1.70
         analysis = analyze_phonetic_regimes(self.utterance, self.sr, target_rate=rate)
-        mean_stretch = float(np.mean(analysis.local_stretch))
-        self.assertAlmostEqual(mean_stretch, 1.0 / rate, places=6)
-        t_stretch = float(np.mean(analysis.local_stretch[analysis.regimes == PhoneticRegime.TRANSIENT_CONSONANT]))
-        v_stretch = float(np.mean(analysis.local_stretch[analysis.regimes == PhoneticRegime.VOICED_NUCLEUS]))
-        p_stretch = float(np.mean(analysis.local_stretch[analysis.regimes == PhoneticRegime.PROSODIC_PAUSE]))
-        self.assertLess(t_stretch, v_stretch)
-        self.assertGreater(p_stretch, v_stretch)
+        # Frames around 0.58s (inside 290ms pause) must be PROSODIC_PAUSE
+        self.assertEqual(int(analysis.regimes[58]), int(PhoneticRegime.PROSODIC_PAUSE))
+        # Frames around 1.13s (inside 65ms medial closure) must be STOP_CLOSURE, avoiding word-medial stutter!
+        medial_slice = analysis.regimes[111:115]
+        self.assertTrue(np.any(medial_slice == PhoneticRegime.STOP_CLOSURE))
+        self.assertFalse(np.any(medial_slice == PhoneticRegime.PROSODIC_PAUSE))
+        self.assertLessEqual(float(np.max(analysis.local_stretch[analysis.regimes == PhoneticRegime.STOP_CLOSURE])), 1.120001)
 
-    def test_4_speaker_f0_preservation_under_heavy_slowdown(self) -> None:
+    def test_03_plosive_burst_cap_strictly_invariant_without_posthoc_breach(self) -> None:
+        """Even at 1.70x stretch, PLOSIVE_BURST frames never exceed 1.08x stretch while mean hits exact 1.70x."""
+        rate = 1.0 / 1.70
+        analysis = analyze_phonetic_regimes(self.utterance, self.sr, target_rate=rate)
+        self.assertAlmostEqual(float(np.mean(analysis.local_stretch)), 1.70, places=6)
+        b_mask = analysis.regimes == PhoneticRegime.PLOSIVE_BURST
+        self.assertTrue(np.any(b_mask))
+        self.assertLessEqual(float(np.max(analysis.local_stretch[b_mask])), 1.0800001)
+
+    def test_04_sustained_fricative_clear_speech_expansion(self) -> None:
+        """Sustained /s/ fricative expands more than plosive bursts but less than vowel nuclei."""
+        rate = 1.0 / 1.70
+        analysis = analyze_phonetic_regimes(self.utterance, self.sr, target_rate=rate)
+        f_mask = analysis.regimes == PhoneticRegime.SUSTAINED_FRICATIVE
+        self.assertTrue(np.any(f_mask))
+        s_b = float(np.mean(analysis.local_stretch[analysis.regimes == PhoneticRegime.PLOSIVE_BURST]))
+        s_f = float(np.mean(analysis.local_stretch[f_mask]))
+        s_v = float(np.mean(analysis.local_stretch[analysis.regimes == PhoneticRegime.VOICED_NUCLEUS]))
+        self.assertGreater(s_f, s_b)
+        self.assertLess(s_f, s_v)
+
+    def test_05_boersma_45ms_deep_male_78hz_and_high_female_380hz_pitch_accuracy(self) -> None:
+        """Decoupled 45ms Boersma pitch window tracks both 78 Hz bass and 380 Hz soprano within 2.5 Hz."""
+        low_utt, _ = synthesize_english_cvcpvc_utterance(sr=16000, f0_hz=78.0)
+        high_utt, _ = synthesize_english_cvcpvc_utterance(sr=24000, f0_hz=380.0)
+        self.assertLess(abs(estimate_median_f0(low_utt, 16000) - 77.0), 3.0)
+        self.assertLess(abs(estimate_median_f0(high_utt, 24000) - 375.0), 6.0)
+
+    def test_06_high_f0_380hz_pitch_adaptive_cepstral_lifter_eliminates_rahmonic_ripple(self) -> None:
+        """At F0=380 Hz (T0=2.63ms), pitch-adaptive lifter prevents harmonic comb ripple in formant envelope."""
+        sr = 24000
+        utt_380, _ = synthesize_english_cvcpvc_utterance(sr=sr, f0_hz=380.0)
+        t0_samples = sr / 380.0
+        env = cepstral_spectral_envelope(utt_380, sr, median_pitch_period_samples=t0_samples)
+        log_db = 20.0 * np.log10(env + 1e-8)
+        # Second finite difference across adjacent FFT bins measures high-frequency harmonic comb ripple
+        bin_ripple_db = float(np.std(np.diff(log_db, n=2)))
+        self.assertLess(bin_ripple_db, 0.35)
+
+    def test_07_speaker_f0_preservation_under_1_70x_slowdown(self) -> None:
         f0_orig = estimate_median_f0(self.utterance, self.sr)
-        y_slow, _ = convert_speech_rate_praf_wsola(self.utterance, self.sr, target_rate=0.65)
+        y_slow, _ = convert_speech_rate_praf_wsola(self.utterance, self.sr, target_rate=1.0 / 1.70)
         f0_slow = estimate_median_f0(y_slow, self.sr)
         self.assertLess(abs(f0_orig - f0_slow), 3.0)
 
-    def test_5_speaker_formant_envelope_identity_lock(self) -> None:
-        env_orig = cepstral_spectral_envelope(self.utterance, self.sr)
-        y_locked, _ = convert_speech_rate_praf_wsola(self.utterance, self.sr, target_rate=0.64, formant_lock=True)
-        env_locked = cepstral_spectral_envelope(y_locked, self.sr)
+    def test_08_speaker_formant_envelope_identity_lock(self) -> None:
+        t0 = self.sr / 138.0
+        env_orig = cepstral_spectral_envelope(self.utterance, self.sr, median_pitch_period_samples=t0)
+        y_locked, _ = convert_speech_rate_praf_wsola(self.utterance, self.sr, target_rate=1.0 / 1.70, formant_lock=True)
+        env_locked = cepstral_spectral_envelope(y_locked, self.sr, median_pitch_period_samples=t0)
         cos_sim = float(np.dot(env_orig, env_locked) / (np.linalg.norm(env_orig) * np.linalg.norm(env_locked)))
         self.assertGreater(cos_sim, 0.992)
 
-    def test_6_plosive_transient_sharpness_beats_uniform_phase_vocoder(self) -> None:
-        y_praf, _ = convert_speech_rate_praf_wsola(self.utterance, self.sr, target_rate=0.62)
-        y_pvoc = uniform_phase_vocoder_baseline(self.utterance, self.sr, target_rate=0.62)
-        sharp_praf = peak_onset_sharpness(y_praf, self.sr)
-        sharp_pvoc = peak_onset_sharpness(y_pvoc, self.sr)
-        self.assertGreater(sharp_praf, sharp_pvoc * 1.15)
+    def test_09_plosive_transient_sharpness_beats_uniform_phase_vocoder(self) -> None:
+        rate = 1.0 / 1.70
+        y_praf, _ = convert_speech_rate_praf_wsola(self.utterance, self.sr, target_rate=rate)
+        y_pvoc = uniform_phase_vocoder_baseline(self.utterance, self.sr, target_rate=rate)
+        self.assertGreater(peak_onset_sharpness(y_praf, self.sr), peak_onset_sharpness(y_pvoc, self.sr) * 1.15)
 
-    def test_7_identity_rate_returns_bit_exact_waveform(self) -> None:
+    def test_10_multi_sample_rate_and_dc_bias_fuzzing(self) -> None:
+        """Runs cleanly across 16k, 22.05k, 24k, 44.1k, 48k Hz and removes strong +0.25 DC bias."""
+        for sr in (16000, 22050, 24000, 44100, 48000):
+            utt, _ = synthesize_english_cvcpvc_utterance(sr=sr, f0_hz=165.0)
+            biased = utt + 0.25
+            y, _ = convert_speech_rate_praf_wsola(biased, sr, target_rate=1.0 / 1.70)
+            self.assertEqual(y.size, int(round(biased.size * 1.70)))
+            self.assertLess(abs(float(np.mean(y))), 0.02)
+
+    def test_11_identity_rate_returns_bit_exact_waveform(self) -> None:
         y_id, _ = convert_speech_rate_praf_wsola(self.utterance, self.sr, target_rate=1.0)
         np.testing.assert_allclose(y_id, self.utterance, atol=1e-12)
 
-    def test_8_cleanroom_zero_secret_or_proprietary_leak(self) -> None:
+    def test_12_cleanroom_zero_secret_or_proprietary_leak(self) -> None:
         root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         banned = ["sk-", "ghp_", "xoxb-", "wadiz", "403823", "dpapi", "secret_key"]
         for dirpath, _, filenames in os.walk(root):

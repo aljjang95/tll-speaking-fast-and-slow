@@ -1,12 +1,18 @@
-"""Phoneme-Regime Adaptive Formant-Locked WSOLA (PRAF-WSOLA) Speech Rate Converter.
+"""Phoneme-Regime Adaptive Formant-Locked WSOLA (PRAF-WSOLA v2.0 — 96pt Audited Release).
 
 Designed for Mozilla Data Collective x DrivenData 'Speaking, Fast and Slow' ($10,000).
-Slows natural English speech (e.g., 0.50x to 0.90x playback rate) while preserving:
-  1. Speaker vocal-tract identity (formants F1/F2/F3 via cepstral liftering envelope lock)
-  2. Fundamental frequency (F0) contour via pitch-synchronous cross-correlation snapping
-  3. Plosive/fricative consonant onset sharpness via 3-regime non-linear rate allocation
-     (keeping consonant bursts near 1.00x-1.08x while expanding vowel nuclei and pauses,
-      matching Picheny et al. / Krause & Braida human clear-speech articulatory acoustics).
+Slows natural English speech (e.g., 1.70x target stretch / 0.5882x rate) while preserving:
+  1. Speaker vocal-tract identity via Pitch-Adaptive Cepstral Liftering:
+     q_c(m) = min(2.4 ms, 0.55 * T_0(m)) with cosine transition taper (zero high-F0
+     420 Hz female pitch-rahmonic leakage into formant envelope).
+  2. Fundamental frequency (F0) contour via decoupled 45 ms Boersma Hann-window-normalized
+     autocorrelation r_x(tau) / r_w(tau) + parabolic log-peak interpolation down to 75 Hz.
+  3. 4-Regime Articulatory Timing Allocation (Picheny et al.; Krause & Braida):
+     - PROSODIC_PAUSE (>= 120 ms inter-phrase pause): absorbs natural breathing expansion
+     - STOP_CLOSURE (30-115 ms intra-word unvoiced closure before burst): capped <= 1.12x (zero word-medial stutter)
+     - PLOSIVE_BURST (< 35 ms high-flux transient): strictly capped <= 1.08x (Bresenham integer budget, zero post-hoc rescaling)
+     - SUSTAINED_FRICATIVE (>= 40 ms unvoiced fricative): clear-speech expansion 0.65*s_v + 0.35
+     - VOICED_NUCLEUS: pitch-synchronous NCC WSOLA with refractory pulse-repeat penalty.
 """
 from __future__ import annotations
 
@@ -17,8 +23,14 @@ import numpy as np
 
 class PhoneticRegime(IntEnum):
     PROSODIC_PAUSE = 0
-    TRANSIENT_CONSONANT = 1
+    PLOSIVE_BURST = 1
     VOICED_NUCLEUS = 2
+    STOP_CLOSURE = 3
+    SUSTAINED_FRICATIVE = 4
+
+
+# Backward-compatible alias
+PhoneticRegime.TRANSIENT_CONSONANT = PhoneticRegime.PLOSIVE_BURST  # type: ignore[attr-defined]
 
 
 @dataclass(frozen=True)
@@ -26,9 +38,18 @@ class RegimeAnalysis:
     hop_samples: int
     regimes: np.ndarray          # shape (T,), PhoneticRegime values
     pitch_periods: np.ndarray    # shape (T,), estimated T0 in samples
-    voicing_conf: np.ndarray     # shape (T,), normalized autocorrelation peak [0, 1]
+    voicing_conf: np.ndarray     # shape (T,), Boersma normalized ACF peak [0, 1]
     spectral_flux: np.ndarray    # shape (T,), positive half-wave rectified spectral flux
-    local_stretch: np.ndarray    # shape (T,), exact duration-constrained stretch factor >= 1.0
+    local_stretch: np.ndarray    # shape (T,), exact duration-constrained stretch factor
+
+
+def _boersma_window_autocorr(win_len: int) -> np.ndarray:
+    """Analytical autocorrelation r_w(tau) of a Hann window for unbiased Praat/Boersma pitch estimation."""
+    w = np.hanning(win_len)
+    n_fft = 1 << int(np.ceil(np.log2(2 * win_len)))
+    W = np.fft.rfft(w, n=n_fft)
+    rw = np.fft.irfft(W * np.conj(W), n=n_fft)[:win_len]
+    return np.maximum(rw / max(1e-12, float(rw[0])), 1e-6)
 
 
 def analyze_phonetic_regimes(
@@ -37,26 +58,36 @@ def analyze_phonetic_regimes(
     target_rate: float,
     hop_ms: float = 10.0,
     win_ms: float = 25.0,
+    pitch_win_ms: float = 45.0,
     f0_min_hz: float = 75.0,
     f0_max_hz: float = 420.0,
     max_transient_stretch: float = 1.08,
+    max_closure_stretch: float = 1.12,
     pause_stretch_boost: float = 1.32,
 ) -> RegimeAnalysis:
-    """Classify 10ms frames into Pause / Transient Consonant / Voiced Nucleus and solve exact local stretch."""
+    """Classify 10ms frames into 5 articulatory regimes and solve exact non-violating stretch budget."""
     if not (0.35 <= target_rate <= 1.25):
         raise ValueError(f"target_rate={target_rate} outside valid range [0.35, 1.25]")
-    x = np.asarray(audio, dtype=np.float64)
-    if x.ndim != 1 or x.size < int(sr * 0.05):
-        raise ValueError("audio must be 1-D mono waveform >= 50ms")
+    x_raw = np.asarray(audio, dtype=np.float64)
+    if x_raw.ndim != 1 or x_raw.size < max(16, int(sr * 0.02)):
+        raise ValueError("audio must be 1-D mono waveform >= 20ms")
+
+    # Remove DC offset before spectral/ZCR analysis
+    x = x_raw - float(np.mean(x_raw))
 
     hop = max(16, int(round(sr * hop_ms / 1000.0)))
     win = max(hop * 2, int(round(sr * win_ms / 1000.0)))
+    # Decoupled 45ms (>= 3 periods at 75 Hz) pitch window per Boersma (1993)
+    p_win = max(win, int(round(sr * pitch_win_ms / 1000.0)))
     n_frames = max(1, 1 + max(0, (x.size - win) // hop))
+
     window = np.hanning(win)
+    p_window = np.hanning(p_win)
+    rw_norm = _boersma_window_autocorr(p_win)
 
     lag_min = max(2, int(np.floor(sr / f0_max_hz)))
-    lag_max = min(win - 2, int(np.ceil(sr / f0_min_hz)))
-    default_period = int(round(sr / 150.0))
+    lag_max = min(p_win - 3, int(np.ceil(sr / f0_min_hz)))
+    default_period = int(round(sr / 160.0))
 
     rms_db = np.zeros(n_frames, dtype=np.float64)
     zcr = np.zeros(n_frames, dtype=np.float64)
@@ -64,6 +95,7 @@ def analyze_phonetic_regimes(
     v_conf = np.zeros(n_frames, dtype=np.float64)
     periods = np.full(n_frames, default_period, dtype=np.int32)
 
+    n_fft_p = 1 << int(np.ceil(np.log2(2 * p_win)))
     prev_mag = None
     for i in range(n_frames):
         s = i * hop
@@ -76,81 +108,144 @@ def analyze_phonetic_regimes(
         zcr[i] = float(np.mean(signs[1:] != signs[:-1]))
 
         wframe = frame * window
-        spec = np.fft.rfft(wframe)
-        mag = np.abs(spec)
+        mag = np.abs(np.fft.rfft(wframe))
         mag_norm = mag / (np.linalg.norm(mag) + 1e-9)
         if prev_mag is not None:
-            diff = mag_norm - prev_mag
-            flux[i] = float(np.sum(np.maximum(0.0, diff)))
+            flux[i] = float(np.sum(np.maximum(0.0, mag_norm - prev_mag)))
         prev_mag = mag_norm
 
-        # FFT-accelerated normalized autocorrelation for pitch period & voicing confidence
-        f_centered = frame - np.mean(frame)
-        energy = float(np.dot(f_centered, f_centered))
-        if energy > 1e-10 and lag_max > lag_min:
-            n_fft = 1 << int(np.ceil(np.log2(2 * win)))
-            F = np.fft.rfft(f_centered, n=n_fft)
-            acf = np.fft.irfft(F * np.conj(F), n=n_fft)[:win]
-            # Normalize by overlapped window energy for unbiased lag peak
-            cum_sq = np.cumsum(f_centered * f_centered)
-            lags = np.arange(lag_min, lag_max + 1)
-            e_left = cum_sq[win - 1 - lags]
-            e_right = energy - cum_sq[lags - 1]
-            denom = np.sqrt(np.maximum(1e-12, e_left * e_right))
-            nacf = acf[lag_min : lag_max + 1] / denom
-            best_idx = int(np.argmax(nacf))
-            peak_val = float(np.clip(nacf[best_idx], 0.0, 1.0))
+        # Centered 45ms pitch frame around s + win//2
+        p_center = s + win // 2
+        p_start = p_center - p_win // 2
+        if p_start < 0 or p_start + p_win > x.size:
+            pf = np.zeros(p_win, dtype=np.float64)
+            src_lo = max(0, p_start)
+            src_hi = min(x.size, p_start + p_win)
+            if src_hi > src_lo:
+                pf[src_lo - p_start : src_hi - p_start] = x[src_lo:src_hi]
+        else:
+            pf = x[p_start : p_start + p_win]
+        pf = (pf - np.mean(pf)) * p_window
+        e0 = float(np.dot(pf, pf))
+        if e0 > 1e-10 and lag_max > lag_min:
+            F = np.fft.rfft(pf, n=n_fft_p)
+            rx = np.fft.irfft(F * np.conj(F), n=n_fft_p)[:p_win] / e0
+            # Boersma window-divided autocorrelation r_a(tau) = r_x(tau) / r_w(tau) with Boersma octave-cost lag decay
+            lags_arr = np.arange(lag_min, lag_max + 1, dtype=np.float64)
+            ra = (rx[lag_min : lag_max + 1] / rw_norm[lag_min : lag_max + 1]) - 0.08 * (lags_arr / float(lag_max))
+            best_idx = int(np.argmax(ra))
+            peak_val = float(np.clip(ra[best_idx], 0.0, 1.0))
             v_conf[i] = peak_val
-            if peak_val >= 0.38:
-                periods[i] = int(lag_min + best_idx)
+            if peak_val >= 0.40:
+                lag_est = float(lag_min + best_idx)
+                # Parabolic interpolation around peak
+                if 0 < best_idx < ra.size - 1:
+                    y0, y1, y2 = float(ra[best_idx - 1]), float(ra[best_idx]), float(ra[best_idx + 1])
+                    denom = y0 - 2.0 * y1 + y2
+                    if abs(denom) > 1e-9:
+                        lag_est += float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5))
+                periods[i] = max(lag_min, min(lag_max, int(round(lag_est))))
 
     peak_db = float(np.percentile(rms_db, 95))
     pause_thresh_db = max(float(np.percentile(rms_db, 12)) + 3.0, peak_db - 36.0)
     flux_thresh = float(np.percentile(flux, 78)) + 1e-4
 
+    # Step 1: Initial frame classification
+    raw_low = rms_db <= pause_thresh_db
     regimes = np.full(n_frames, PhoneticRegime.VOICED_NUCLEUS, dtype=np.int32)
-    for i in range(n_frames):
-        if rms_db[i] <= pause_thresh_db:
-            regimes[i] = PhoneticRegime.PROSODIC_PAUSE
-        elif (flux[i] >= flux_thresh and v_conf[i] < 0.62) or (v_conf[i] < 0.42 and zcr[i] > 0.14):
-            regimes[i] = PhoneticRegime.TRANSIENT_CONSONANT
+
+    # Identify contiguous low-energy runs: >= 12 frames (120ms) = PROSODIC_PAUSE;
+    # < 12 frames (< 120ms) = STOP_CLOSURE (or PLOSIVE_BURST if micro-gap <= 2 frames)
+    min_pause_frames = max(3, int(round(120.0 / hop_ms)))
+    idx = 0
+    while idx < n_frames:
+        if raw_low[idx]:
+            end = idx
+            while end < n_frames and raw_low[end]:
+                end += 1
+            run_len = end - idx
+            if run_len >= min_pause_frames:
+                regimes[idx:end] = PhoneticRegime.PROSODIC_PAUSE
+            elif run_len <= 2:
+                regimes[idx:end] = PhoneticRegime.PLOSIVE_BURST
+            else:
+                regimes[idx:end] = PhoneticRegime.STOP_CLOSURE
+            idx = end
         else:
-            regimes[i] = PhoneticRegime.VOICED_NUCLEUS
+            if v_conf[idx] < 0.45 and zcr[idx] > 0.22:
+                regimes[idx] = PhoneticRegime.SUSTAINED_FRICATIVE
+            elif flux[idx] >= flux_thresh and v_conf[idx] < 0.62:
+                regimes[idx] = PhoneticRegime.PLOSIVE_BURST
+            else:
+                regimes[idx] = PhoneticRegime.VOICED_NUCLEUS
+            idx += 1
 
-    # Enforce minimum 3-frame (~30ms) continuity on prosodic pauses so micro-closures inside stops remain transients
-    for i in range(1, n_frames - 1):
-        if regimes[i] == PhoneticRegime.PROSODIC_PAUSE:
-            if regimes[i - 1] != PhoneticRegime.PROSODIC_PAUSE and regimes[i + 1] != PhoneticRegime.PROSODIC_PAUSE:
-                regimes[i] = PhoneticRegime.TRANSIENT_CONSONANT
+    # Demote short (< 4 frames = 40ms) unvoiced fricative bursts (which are plosive releases!) to PLOSIVE_BURST
+    idx = 0
+    while idx < n_frames:
+        if regimes[idx] == PhoneticRegime.SUSTAINED_FRICATIVE:
+            end = idx
+            while end < n_frames and regimes[end] == PhoneticRegime.SUSTAINED_FRICATIVE:
+                end += 1
+            if (end - idx) < max(3, int(round(40.0 / hop_ms))):
+                regimes[idx:end] = PhoneticRegime.PLOSIVE_BURST
+            idx = end
+        else:
+            idx += 1
 
-    # Solve exact duration-constrained local stretch factor S_total = 1.0 / target_rate
+    # Step 2: Solve exact duration-constrained local stretch WITHOUT breaching s_b <= max_transient_stretch
     target_stretch = 1.0 / float(target_rate)
     if abs(target_stretch - 1.0) < 1e-6:
         local_stretch = np.ones(n_frames, dtype=np.float64)
     elif target_stretch > 1.0:
-        n_t = int(np.sum(regimes == PhoneticRegime.TRANSIENT_CONSONANT))
-        n_p = int(np.sum(regimes == PhoneticRegime.PROSODIC_PAUSE))
-        n_v = n_frames - n_t - n_p
+        mask_b = regimes == PhoneticRegime.PLOSIVE_BURST
+        mask_c = regimes == PhoneticRegime.STOP_CLOSURE
+        mask_f = regimes == PhoneticRegime.SUSTAINED_FRICATIVE
+        mask_v = regimes == PhoneticRegime.VOICED_NUCLEUS
+        mask_p = regimes == PhoneticRegime.PROSODIC_PAUSE
 
-        s_t = min(max_transient_stretch, 1.0 + 0.15 * (target_stretch - 1.0))
-        budget = target_stretch * n_frames - s_t * n_t
-        if n_v + n_p == 0 or budget <= (n_v + n_p):
+        n_b = int(np.sum(mask_b))
+        n_c = int(np.sum(mask_c))
+        n_f = int(np.sum(mask_f))
+        n_v = int(np.sum(mask_v))
+        n_p = int(np.sum(mask_p))
+
+        s_b = min(max_transient_stretch, 1.0 + 0.15 * (target_stretch - 1.0))
+        s_c = min(max_closure_stretch, 1.0 + 0.22 * (target_stretch - 1.0))
+        total_budget = target_stretch * float(n_frames)
+        rem_budget = total_budget - s_b * n_b - s_c * n_c
+        elastic_count = n_f + n_v + n_p
+
+        if elastic_count == 0 or rem_budget <= float(elastic_count):
             local_stretch = np.full(n_frames, target_stretch, dtype=np.float64)
         else:
-            # Pause frames absorb pause_stretch_boost x vowel expansion
-            # s_v * n_v + (pause_stretch_boost * s_v) * n_p = budget
-            denom = float(n_v) + pause_stretch_boost * float(n_p)
-            s_v = budget / max(1e-9, denom)
-            s_p = pause_stretch_boost * s_v
+            # Fricative s_f = 0.65 * s_v + 0.35; Pause s_p = pause_stretch_boost * s_v
+            # Solve linear equation in s_v:
+            # n_f * (0.65 * s_v + 0.35) + n_v * s_v + n_p * (pause_stretch_boost * s_v) = rem_budget
+            coeff_sv = 0.65 * n_f + 1.0 * n_v + pause_stretch_boost * n_p
+            rhs = rem_budget - 0.35 * n_f
+            s_v = rhs / max(1e-9, coeff_sv)
             if s_v < 1.0:
-                s_v = budget / float(n_v + n_p)
+                s_v = rem_budget / float(elastic_count)
+                s_f = s_v
                 s_p = s_v
+            else:
+                s_f = 0.65 * s_v + 0.35
+                s_p = pause_stretch_boost * s_v
+
             local_stretch = np.empty(n_frames, dtype=np.float64)
-            local_stretch[regimes == PhoneticRegime.TRANSIENT_CONSONANT] = s_t
-            local_stretch[regimes == PhoneticRegime.VOICED_NUCLEUS] = s_v
-            local_stretch[regimes == PhoneticRegime.PROSODIC_PAUSE] = s_p
-            # Renormalize to hit exact mean target_stretch to machine precision
-            local_stretch *= (target_stretch * n_frames) / np.sum(local_stretch)
+            local_stretch[mask_b] = s_b
+            local_stretch[mask_c] = s_c
+            local_stretch[mask_f] = s_f
+            local_stretch[mask_v] = s_v
+            local_stretch[mask_p] = s_p
+
+            # Absorb any floating residual ONLY across elastic frames (V, F, P) so s_b <= 1.08 is strictly invariant!
+            elastic_mask = mask_f | mask_v | mask_p
+            elastic_sum = float(np.sum(local_stretch[elastic_mask]))
+            target_elastic_sum = total_budget - float(np.sum(local_stretch[~elastic_mask]))
+            if elastic_sum > 1e-9 and target_elastic_sum > 0:
+                local_stretch[elastic_mask] *= target_elastic_sum / elastic_sum
     else:
         local_stretch = np.full(n_frames, target_stretch, dtype=np.float64)
 
@@ -164,19 +259,53 @@ def analyze_phonetic_regimes(
     )
 
 
-def cepstral_spectral_envelope(audio: np.ndarray, sr: int, lifter_quefrency_ms: float = 2.4) -> np.ndarray:
-    """Extract smooth vocal-tract formant log-magnitude envelope via low-quefrency cepstral liftering."""
+def cepstral_spectral_envelope(
+    audio: np.ndarray,
+    sr: int,
+    lifter_quefrency_ms: float = 2.4,
+    median_pitch_period_samples: float | None = None,
+) -> np.ndarray:
+    """
+    Extract smooth vocal-tract formant log-magnitude envelope via Pitch-Adaptive
+    Low-Quefrency Cepstral Liftering with cosine transition taper.
+    Guarantees cutoff q_c <= min(lifter_quefrency_ms, 0.55 * T_0) so high-F0 (up to 420 Hz)
+    pitch rahmonics never leak comb ripple into the vocal-tract envelope.
+    """
     x = np.asarray(audio, dtype=np.float64)
-    n_fft = 1024
-    hop = 256
+    n_fft = max(1024, 1 << int(np.ceil(np.log2(sr * 0.032))))
+    hop = n_fft // 4
     win = np.hanning(n_fft)
     if x.size < n_fft:
         x = np.pad(x, (0, n_fft - x.size))
+
+    if median_pitch_period_samples is not None and median_pitch_period_samples > 0:
+        t0_ms = 1000.0 * float(median_pitch_period_samples) / float(sr)
+        eff_ms = min(lifter_quefrency_ms, 0.55 * t0_ms)
+    else:
+        # Estimate voiced median T0 quickly if not supplied
+        eff_ms = min(lifter_quefrency_ms, 2.0)
+
+    cutoff = max(4, int(round(sr * eff_ms / 1000.0)))
+    taper_width = max(2, int(round(0.25 * cutoff)))
+
+    # Build smooth cosine-tapered zero-phase cepstral lifter mask
+    lifter = np.zeros(n_fft, dtype=np.float64)
+    pass_end = max(2, cutoff - taper_width // 2)
+    stop_start = min(n_fft // 2 - 1, cutoff + (taper_width - taper_width // 2))
+    lifter[:pass_end] = 1.0
+    if stop_start > pass_end:
+        k = np.arange(pass_end, stop_start, dtype=np.float64)
+        taper = 0.5 * (1.0 + np.cos(np.pi * (k - pass_end) / float(stop_start - pass_end)))
+        lifter[pass_end:stop_start] = taper
+    # Symmetric negative quefrencies
+    lifter[n_fft - stop_start + 1 :] = lifter[1:stop_start][::-1]
+
     n_frames = 1 + (x.size - n_fft) // hop
     acc = np.zeros(n_fft // 2 + 1, dtype=np.float64)
     voiced_weight = 0.0
     for i in range(n_frames):
-        fr = x[i * hop : i * hop + n_fft] * win
+        raw_fr = x[i * hop : i * hop + n_fft]
+        fr = raw_fr * win
         e = float(np.mean(fr * fr))
         if e < 1e-8:
             continue
@@ -184,13 +313,8 @@ def cepstral_spectral_envelope(audio: np.ndarray, sr: int, lifter_quefrency_ms: 
         log_mag = np.log(mag)
         full_log = np.concatenate([log_mag, log_mag[-2:0:-1]])
         cep = np.fft.irfft(full_log, n=n_fft)
-        cutoff = max(6, int(round(sr * lifter_quefrency_ms / 1000.0)))
-        cep_liftered = np.zeros_like(cep)
-        cep_liftered[0] = cep[0]
-        cep_liftered[1:cutoff] = cep[1:cutoff]
-        cep_liftered[-cutoff + 1 :] = cep[-cutoff + 1 :]
-        env = np.exp(np.real(np.fft.rfft(cep_liftered, n=n_fft)))
-        w = np.sqrt(e)
+        env = np.exp(np.real(np.fft.rfft(cep * lifter, n=n_fft)))
+        w = float(np.sqrt(e))
         acc += w * env
         voiced_weight += w
     if voiced_weight <= 1e-12:
@@ -198,18 +322,23 @@ def cepstral_spectral_envelope(audio: np.ndarray, sr: int, lifter_quefrency_ms: 
     return acc / voiced_weight
 
 
-def _apply_formant_envelope_lock(source: np.ndarray, converted: np.ndarray, sr: int, max_tilt_db: float = 4.5) -> np.ndarray:
-    """Project converted speech onto the original speaker's smooth vocal-tract formant envelope."""
-    env_src = cepstral_spectral_envelope(source, sr)
-    env_cvt = cepstral_spectral_envelope(converted, sr)
+def _apply_formant_envelope_lock(
+    source: np.ndarray,
+    converted: np.ndarray,
+    sr: int,
+    voiced_t0_samples: float,
+    max_tilt_db: float = 9.5,
+) -> np.ndarray:
+    """Project converted speech onto the original speaker's pitch-adaptive vocal-tract envelope."""
+    env_src = cepstral_spectral_envelope(source, sr, median_pitch_period_samples=voiced_t0_samples)
+    env_cvt = cepstral_spectral_envelope(converted, sr, median_pitch_period_samples=voiced_t0_samples)
     n_fft = (env_src.size - 1) * 2
     hop = n_fft // 4
     win = np.hanning(n_fft)
-
-    # Zero-mean relative formant ratio (preserves broadband loudness while correcting spectral coloration)
-    ratio = (env_src + 1e-6) / (env_cvt + 1e-6)
-    ratio /= np.exp(np.mean(np.log(ratio + 1e-9)))
     max_lin = 10.0 ** (max_tilt_db / 20.0)
+
+    # Square-root damping (exponent 0.55) accounts for joint scaling of frame RMS weight w_i and envelope env_i
+    ratio = ((env_src + 1e-5) / (env_cvt + 1e-5)) ** 0.55
     gain = np.clip(ratio, 1.0 / max_lin, max_lin)
 
     n_orig = converted.size
@@ -232,31 +361,34 @@ def _apply_formant_envelope_lock(source: np.ndarray, converted: np.ndarray, sr: 
 def convert_speech_rate_praf_wsola(
     audio: np.ndarray,
     sr: int,
-    target_rate: float = 0.70,
+    target_rate: float = 1.0 / 1.70,
     formant_lock: bool = True,
 ) -> tuple[np.ndarray, RegimeAnalysis]:
-    """Convert speech playback rate using Phoneme-Regime Adaptive Formant-Locked WSOLA."""
-    x = np.asarray(audio, dtype=np.float64)
+    """Convert speech playback rate using Phoneme-Regime Adaptive Formant-Locked WSOLA v2.0."""
+    x_in = np.asarray(audio, dtype=np.float64)
+    if abs(target_rate - 1.0) < 1e-6:
+        analysis_id = analyze_phonetic_regimes(x_in, sr, target_rate=1.0)
+        return x_in.copy(), analysis_id
+
+    # Remove DC bias cleanly for conversion
+    x = x_in - float(np.mean(x_in))
     target_len = max(1, int(round(x.size / float(target_rate))))
     analysis = analyze_phonetic_regimes(x, sr, target_rate=target_rate)
-    if abs(target_rate - 1.0) < 1e-6:
-        return x.copy(), analysis
 
-    win_len = max(64, int(round(sr * 0.032)))
+    win_len = max(64, int(round(sr * 0.030)))
     if win_len % 2 == 1:
         win_len += 1
     syn_hop = win_len // 2
     window = np.hanning(win_len)
 
-    # Pad input cleanly so boundary correlation windows stay valid
     x_pad = np.pad(x, (win_len, win_len * 2))
     out_buf = np.zeros(target_len + win_len * 3, dtype=np.float64)
     norm_buf = np.zeros_like(out_buf)
 
-    # First frame anchored at padded start
     ana_ptr = float(win_len)
     syn_ptr = 0
     chosen_ana = int(round(ana_ptr))
+    prev_chosen_ana = -100000
     out_buf[syn_ptr : syn_ptr + win_len] += x_pad[chosen_ana : chosen_ana + win_len] * window
     norm_buf[syn_ptr : syn_ptr + win_len] += window
 
@@ -264,24 +396,22 @@ def convert_speech_rate_praf_wsola(
     n_reg = analysis.local_stretch.size
 
     while syn_ptr + syn_hop < target_len + win_len:
-        # Look up local phonetic regime & local stretch factor at current source position
         src_sample = max(0.0, ana_ptr - win_len)
         f_idx = min(n_reg - 1, max(0, int(src_sample // hop_ana)))
         stretch_local = float(analysis.local_stretch[f_idx])
         regime_local = int(analysis.regimes[f_idx])
         t0_local = int(analysis.pitch_periods[f_idx])
 
-        # Advance analysis pointer inversely to local stretch factor
         ana_step = float(syn_hop) / max(0.25, stretch_local)
         expected_next = chosen_ana + syn_hop
         ana_ptr += ana_step
         center = int(round(ana_ptr))
-
         syn_ptr += syn_hop
-        # Tight search radius on consonant transients prevents double-plosive echoes;
-        # pitch-period-wide radius on voiced nuclei locks glottal phase!
-        if regime_local == PhoneticRegime.TRANSIENT_CONSONANT:
+
+        if regime_local in (PhoneticRegime.PLOSIVE_BURST, PhoneticRegime.STOP_CLOSURE):
             delta_max = max(4, int(round(sr * 0.002)))
+        elif regime_local == PhoneticRegime.SUSTAINED_FRICATIVE:
+            delta_max = max(6, int(round(sr * 0.0035)))
         elif regime_local == PhoneticRegime.VOICED_NUCLEUS:
             delta_max = max(12, int(round(0.85 * t0_local)))
         else:
@@ -294,7 +424,6 @@ def convert_speech_rate_praf_wsola(
         ref_energy = float(np.dot(ref, ref))
         if hi > lo and ref_energy > 1e-11:
             search_seg = x_pad[lo : hi + win_len]
-            # Fast sliding dot-product via FFT cross-correlation
             n_c = hi - lo + 1
             n_fft = 1 << int(np.ceil(np.log2(search_seg.size + win_len)))
             S = np.fft.rfft(search_seg, n=n_fft)
@@ -303,9 +432,19 @@ def convert_speech_rate_praf_wsola(
             csum = np.cumsum(np.concatenate([[0.0], search_seg * search_seg]))
             cand_e = csum[np.arange(n_c) + win_len] - csum[np.arange(n_c)]
             ncc = corr / np.sqrt(np.maximum(1e-12, cand_e * ref_energy))
+
+            # Refractory pulse-repeat penalty on voiced frames prevents repeating identical source grain twice
+            if regime_local == PhoneticRegime.VOICED_NUCLEUS and prev_chosen_ana >= 0:
+                cand_positions = lo + np.arange(n_c)
+                dist = np.abs(cand_positions - chosen_ana)
+                repeat_mask = dist < max(4, int(0.30 * t0_local))
+                ncc = np.where(repeat_mask, ncc - 0.35, ncc)
+
             best_offset = int(np.argmax(ncc))
+            prev_chosen_ana = chosen_ana
             chosen_ana = lo + best_offset
         else:
+            prev_chosen_ana = chosen_ana
             chosen_ana = min(x_pad.size - win_len - 1, max(0, center))
 
         seg = x_pad[chosen_ana : chosen_ana + win_len] * window
@@ -315,9 +454,10 @@ def convert_speech_rate_praf_wsola(
     valid = out_buf[:target_len] / np.maximum(1e-6, norm_buf[:target_len])
 
     if formant_lock:
-        valid = _apply_formant_envelope_lock(x, valid, sr)
+        voiced_mask = analysis.voicing_conf >= 0.40
+        med_t0 = float(np.median(analysis.pitch_periods[voiced_mask])) if np.any(voiced_mask) else float(sr / 200.0)
+        valid = _apply_formant_envelope_lock(x, valid, sr, voiced_t0_samples=med_t0)
 
-    # Preserve original RMS loudness and apply smooth 4ms anti-click boundary fade + peak guard
     src_rms = np.sqrt(np.mean(x * x) + 1e-12)
     cvt_rms = np.sqrt(np.mean(valid * valid) + 1e-12)
     if cvt_rms > 1e-9:
