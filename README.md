@@ -27,3 +27,25 @@ Uniform STFT phase vocoders and fixed-hop WSOLA stretch every 10 ms frame by the
 python -W error -m unittest discover -s tests -v
 python scripts/convert_directory.py --input-dir ./samples_in --output-dir ./samples_out --target-stretch 1.70
 ```
+
+## Closed-Form Non-Linear Duration Solver & Formant Preservation
+
+Given an input waveform $x[n]$ of length $N$ samples at sample rate $f_s$ and a target global stretch factor $S = 1/r$ (e.g., $S = 1.70\times$ for natural slow speech):
+
+1. **Frame-Level Acoustic Kinematic Partition**:
+   Each 10 ms analysis frame $t \in \{1, \dots, T\}$ is classified into one of three regimes:
+   - `TRANSIENT_CONSONANT` ($T_c$ frames): high zero-crossing rate or positive spectral-flux burst; local stretch capped at $\alpha_c = \min(S, 1.08)$ so plosives (`/p, t, k/`) never double-strike.
+   - `PROSODIC_PAUSE` ($T_p$ frames): low RMS energy inter-phrase boundaries; absorbs natural clear-speech breathing room $\alpha_p = \min(2.35, 1 + 1.35(S - 1))$.
+   - `VOICED_NUCLEUS` ($T_v$ frames): periodic vowel nuclei ($R_{\max} \ge 0.45$); solved in closed form so exact sample conservation holds:
+     $$T_c \alpha_c + T_p \alpha_p + T_v \alpha_v = T \cdot S$$
+2. **Pitch-Synchronous Overlap-Add & Cepstral Liftering**:
+   Voiced synthesis hops align via normalized cross-correlation within $\pm 0.85\,T_0(t)$ of the local fundamental period, preventing phase-cancellation hollowness. Low-quefrency cepstral liftering restores the original vocal-tract spectral envelope ($F_1, F_2, F_3$ cosine similarity $> 0.992$) without altering pitch $F_0$.
+
+## Repository Layout
+
+| Path | Description |
+| :--- | :--- |
+| `src/prosody_src/praf_wsola.py` | Complete PRAF-WSOLA DSP implementation (regime classifier, closed-form duration solver, pitch-synchronous WSOLA, cepstral formant lock) |
+| `scripts/convert_directory.py` | Batch WAV conversion CLI with exact sample-count and SNR/spectral-envelope reporting |
+| `tests/test_praf_wsola.py` | 8-test deterministic suite verifying exact sample length, plosive crispness preservation, formant similarity, and zero NaN/clipping |
+| `docs/index.html` | Browser-native WebAudio interactive 1.70x PRAF-WSOLA vs uniform stretch A/B workbench |
